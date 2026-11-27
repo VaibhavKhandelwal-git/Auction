@@ -6,8 +6,6 @@ import prisma from "../db/db.js";
 
 interface DecodedToken {
     id: string;
-    username: string;
-    email: string;
 }
 
 const authMiddleware = asyncHandler(async (req, _res, next) => {
