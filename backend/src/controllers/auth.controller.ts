@@ -132,12 +132,35 @@ const signup = asyncHandler(async (req, res) => {
         .json(new apiResponse(201, user, "User Created Successfully"));
 });
 
+const refreshToken = asyncHandler(async(req,res)=>{
+    const {accessToken, refreshToken} = await generateTokens((req as any).user.id);
+    const userData = await prisma.user.findUnique({
+        where: { id: (req as any).user.id },
+        omit: {
+            password: true,
+            refreshToken: true
+        }
+    });
 
+    return res
+        .cookie("accessToken", accessToken, {
+            ...cookieOptions,
+            maxAge: 15 * 60 * 1000
+        })
+        .cookie("refreshToken", refreshToken, {
+            ...cookieOptions,
+            maxAge: 7 * 24 * 60 * 60 * 1000
+        })
+        .status(200)
+        .json(new apiResponse(200, userData, "Tokens refreshed successfully"));
+});
 
+const checkAuth = asyncHandler(async (req, res) => {
+    const user = (req as any).user;
 
+    return res
+        .status(200)
+        .json(new apiResponse(200, user, "User fetched successfully"));
+});
 
-
-
-
-
-export { login, logout, signup };
+export { login, logout, signup, refreshToken, checkAuth };
