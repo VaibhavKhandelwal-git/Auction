@@ -33,6 +33,17 @@ enum AuctionStatus {
   CANCELLED
 }
 
+enum AuctionCategory {
+  ELECTRONICS
+  GAMING
+  FASHION
+  COLLECTIBLES
+  SNEAKERS
+  FURNITURE
+  BOOKS_MANGA
+  OTHER
+}
+
 model Auction {
   id            String        @id @default(cuid())
   title         String
@@ -42,6 +53,7 @@ model Auction {
   startTime     DateTime
   endTime       DateTime
   status        AuctionStatus @default(UPCOMING)
+  category      AuctionCategory @default(OTHER)
 
   images        Json
 

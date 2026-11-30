@@ -1,4 +1,3 @@
-
 import asyncHandler from "../utils/asyncHandler.js";
 import prisma from "../db/db.js";
 import apiError from "../utils/apiError.js";
@@ -19,34 +18,30 @@ const updateProfilePic = asyncHandler(async (req, res) => {
     }
 
     const currentUser = (req as any).user;
+    let user;
 
-    // Update the profile picture in PostgreSQL
-    const user = await prisma.user.update({
-        where: {
-            id: currentUser.id
-        },
-        data: {
-            profilePicture: cloudinaryFile.secure_url,
-            cloudinaryPublicId: cloudinaryFile.public_id
-        },
-        omit: {
-            password: true,
-            refreshToken: true
-        }
-    });
+    try {
+        user = await prisma.user.update({
+            where: { id: currentUser.id },
+            data: {
+                profilePicture: cloudinaryFile.secure_url,
+                cloudinaryPublicId: cloudinaryFile.public_id
+            },
+            omit: {
+                password: true,
+                refreshToken: true
+            }
+        });
+    } catch (error) {
+        await deleteFromCloudinary(cloudinaryFile.public_id);
+        throw error;
+    }
 
-    // Delete the old picture after successfully updating the database
     if (currentUser.cloudinaryPublicId) {
         await deleteFromCloudinary(currentUser.cloudinaryPublicId);
     }
 
-    return res
-        .status(200)
-        .json(
-            new apiResponse(
-                200,
-                user,
-                "Profile picture updated successfully"
-            )
-        );
+    return res.status(200).json(new apiResponse(200, user, "Profile picture updated successfully"));
 });
+
+export { updateProfilePic };
