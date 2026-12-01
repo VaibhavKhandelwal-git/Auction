@@ -1,28 +1,35 @@
+
 import asyncHandler from "../utils/asyncHandler.js";
 import apiError from "../utils/apiError.js";
+import apiResponse from "../utils/apiResponse.js";
+import prisma from "../db/db.js";
 import { AuctionCategory } from "../../generated/prisma/enums.js";
-import {uploadToCloudinary} from "../utils/cloudinary.js";
+import { uploadToCloudinary } from "../utils/cloudinary.js";
 
 const createAuction = asyncHandler(async (req, res) => {
-    const { title, description, startingPrice, startTime, endTime, category } = req.body;
+    const { title, description, startingPrice, startTime, endTime, category, images } = req.body;
 
-    if (!title?.trim() || !description?.trim() || !startingPrice || !startTime || !endTime || !category?.trim()) {
+    if (
+        typeof title !== "string" || !title?.trim() ||
+        typeof description !== "string" || !description?.trim() ||
+        startingPrice === undefined || startingPrice === null || startingPrice === "" ||
+        !startTime || !endTime || !category
+    ) {
         throw new apiError(400, "All fields are required");
     }
 
-    const images = req.files as Express.Multer.File[];
-
-    if (!images || images.length < 4 || images.length > 6) {
+    if (!Array.isArray(images) || images.length < 4 || images.length > 6) {
         throw new apiError(400, "Auction must have between 4 and 6 images");
     }
 
     const price = Number(startingPrice);
-    const start = new Date(startTime);
-    const end = new Date(endTime);
 
     if (!Number.isFinite(price) || price < 250 || price > 1000000) {
         throw new apiError(400, "Starting price must be between ₹250 and ₹10 lakh");
     }
+
+    const start = new Date(startTime);
+    const end = new Date(endTime);
 
     if (isNaN(start.getTime()) || isNaN(end.getTime())) {
         throw new apiError(400, "Invalid start or end time");
@@ -31,23 +38,271 @@ const createAuction = asyncHandler(async (req, res) => {
     const now = Date.now();
     const duration = end.getTime() - start.getTime();
 
-    if (start.getTime() < now + 60 * 60 * 1000) {
-        throw new apiError(400, "Auction must be scheduled at least 1 hour in advance");
+    if (start.getTime() < now + 15 * 60 * 1000) {
+        throw new apiError(400, "Auction must be scheduled at least 15 minutes in advance");
     }
 
-    if (duration < 10 * 1000) {
-        throw new apiError(400, "Auction duration must be at least 10 seconds");
+    if (duration < 10 * 1000 || duration > 23 * 60 * 60 * 1000) {
+        throw new apiError(400, "Auction duration must be between 10 seconds and 23 hours");
     }
 
-    if (duration > 23 * 60 * 60 * 1000) {
-        throw new apiError(400, "Auction duration cannot exceed 23 hours");
-    }
-
+    // Validate category
     if (!Object.values(AuctionCategory).includes(category)) {
         throw new apiError(400, "Invalid auction category");
     }
 
     const sellerId = (req as any).user.id;
+
+    const userAuction = await prisma.auction.create({
+        data: {
+            title: title.trim(),
+            description: description.trim(),
+            startingPrice: price,
+            currentPrice: price,
+            startTime: start,
+            endTime: end,
+            category: category as AuctionCategory,
+            images,
+            sellerId
+        }
+    });
+
+    return res.status(201).json(
+        new apiResponse(201, userAuction, "Auction created successfully")
+    );
 });
 
-export { createAuction };
+const uploadAuctionImage = asyncHandler(async (req, res) => {
+    const image = req.file;
+
+    if (!image) {
+        throw new apiError(400, "Image is required");
+    }
+
+    const uploadedImage = await uploadToCloudinary(image.path);
+
+    if (!uploadedImage) {
+        throw new apiError(500, "Failed to upload image");
+    }
+
+    return res.status(200).json(
+        new apiResponse(
+            200,
+            {
+                url: uploadedImage.secure_url,
+                publicId: uploadedImage.public_id
+            },
+            "Image uploaded successfully"
+        )
+    );
+});
+
+const updateAuction = asyncHandler(async (req, res) => {
+
+    const { title, description, category } = req.body;
+    const { id } = req.params;
+    const sellerId = (req as any).user.id;
+
+    if (typeof id !== "string") {
+        throw new apiError(400, "Invalid auction ID");
+    }
+
+    // at least one field is provided
+    if (title === undefined && description === undefined && category === undefined) {
+        throw new apiError(400, "At least one field is required to update");
+    }
+
+    if (title !== undefined && (typeof title !== "string" || !title.trim())) {
+        throw new apiError(400, "Title cannot be empty");
+    }
+
+    if (description !== undefined && (typeof description !== "string" || !description.trim())) {
+        throw new apiError(400, "Description cannot be empty");
+    }
+
+    if (category !== undefined && !Object.values(AuctionCategory).includes(category)) {
+        throw new apiError(400, "Invalid auction category");
+    }
+
+    const auction = await prisma.auction.findUnique({
+        where: { id }
+    });
+
+    if (!auction) {
+        throw new apiError(404, "Auction not found");
+    }
+
+    if (auction.sellerId !== sellerId) {
+        throw new apiError(403, "Unauthorized Access");
+    }
+
+    if (auction.status === "ENDED" || auction.status === "CANCELLED") {
+        throw new apiError(400, "This auction can no longer be updated");
+    }
+
+    //update based on condtions
+    const updatedAuction = await prisma.auction.update({
+        where: { id },
+        data: {
+            ...(title !== undefined && { title: title.trim() }),
+            ...(description !== undefined && { description: description.trim() }),
+            ...(category !== undefined && { category })
+        }
+    });
+
+    return res.status(200).json(
+        new apiResponse(200, updatedAuction, "Auction updated successfully")
+    );
+});
+
+const updateAuctionPrice = asyncHandler(async (req, res) => {
+    
+    const { startingPrice } = req.body;
+    const { id } = req.params;
+    const sellerId = (req as any).user.id;
+
+    if (typeof id !== "string") {
+        throw new apiError(400, "Invalid auction ID");
+    }
+
+    if (
+        startingPrice === undefined ||
+        startingPrice === null ||
+        startingPrice === ""
+    ) {
+        throw new apiError(400, "Starting price is required");
+    }
+
+    const price = Number(startingPrice);
+
+    if (
+        !Number.isFinite(price) ||
+        !Number.isInteger(price) ||
+        price < 250 ||
+        price > 1000000
+    ) {
+        throw new apiError(400, "Starting price must be a whole number between ₹250 and ₹10 lakh");
+    }
+
+    // Perform database operations inside a transaction
+    const updatedAuction = await prisma.$transaction(async (tx) => {
+
+        // Lock the auction row
+        await tx.$queryRaw`
+            SELECT "id" FROM "Auction"
+            WHERE "id" = ${id}
+            FOR UPDATE
+        `;
+
+        const auction = await tx.auction.findUnique({
+            where: { id }
+        });
+
+        if (!auction) {
+            throw new apiError(404, "Auction not found");
+        }
+
+        if (auction.sellerId !== sellerId) {
+            throw new apiError(403, "Unauthorized Access");
+        }
+
+        if (auction.status === "ENDED" || auction.status === "CANCELLED") {
+            throw new apiError(400, "This auction can no longer be updated");
+        }
+
+        if (price >= Number(auction.startingPrice)) {
+            throw new apiError(400, "New starting price must be lower than the current starting price");
+        }
+
+        // Check whether bids exist
+        const bidCount = await tx.bid.count({
+            where: { auctionId: id }
+        });
+
+        if (auction.status === "ACTIVE" && bidCount > 0) {
+            throw new apiError(400, "Starting price cannot be reduced after bids have been placed");
+        }
+
+        // Update both prices
+        const fAuction = await tx.auction.update({
+            where: { id },
+            data: {
+                startingPrice: price,
+                currentPrice: price
+            }
+        });
+
+        return fAuction;
+    });
+
+    return res.status(200).json(
+        new apiResponse(200,updatedAuction,"Auction starting price updated successfully")
+    );
+});
+
+const updateAuctionTiming = asyncHandler(async (req, res) => {
+    const { startTime, endTime } = req.body;
+    const { id } = req.params;
+    const sellerId = (req as any).user.id;
+
+    if (typeof id !== "string") {
+        throw new apiError(400, "Invalid auction ID");
+    }
+
+    if (!startTime || !endTime) {
+        throw new apiError(400, "Start time and end time are required");
+    }
+
+    const start = new Date(startTime);
+    const end = new Date(endTime);
+
+    if (isNaN(start.getTime()) || isNaN(end.getTime())) {
+        throw new apiError(400, "Invalid start or end time");
+    }
+
+    const now = Date.now();
+
+    if (start.getTime() < now + 15 * 60 * 1000) {
+        throw new apiError(400, "Auction must be scheduled at least 15 minutes in advance");
+    }
+
+    const duration = end.getTime() - start.getTime();
+
+    if (duration < 10 * 1000 || duration > 23 * 60 * 60 * 1000) {
+        throw new apiError(400, "Auction duration must be between 10 seconds and 23 hours");
+    }
+
+    const auction = await prisma.auction.findUnique({
+        where: { id }
+    });
+
+    if (!auction) {
+        throw new apiError(404, "Auction not found");
+    }
+
+    if (auction.sellerId !== sellerId) {
+        throw new apiError(403, "Unauthorized Access");
+    }
+
+    if (auction.status !== "UPCOMING") {
+        throw new apiError(400, "Only upcoming auctions can be rescheduled");
+    }
+
+    const remainingTime = auction.startTime.getTime() - Date.now();
+
+    if (remainingTime <= 5 * 60 * 1000) {
+        throw new apiError(400, "Auction timing can no longer be changed");
+    }
+
+    const updatedAuction = await prisma.auction.update({
+        where: { id },
+        data: {
+            startTime: start,
+            endTime: end
+        }
+    });
+
+    return res.status(200).json(new apiResponse(200, updatedAuction,"Auction timing updated successfully"));
+});
+
+export { createAuction, uploadAuctionImage, updateAuction, updateAuctionPrice, updateAuctionTiming };
