@@ -4,7 +4,7 @@ import apiError from "../utils/apiError.js";
 import apiResponse from "../utils/apiResponse.js";
 import prisma from "../db/db.js";
 import { AuctionCategory } from "../../generated/prisma/enums.js";
-import { uploadToCloudinary } from "../utils/cloudinary.js";
+import { uploadToCloudinary, deleteFromCloudinary } from "../utils/cloudinary.js";
 
 const createAuction = asyncHandler(async (req, res) => {
     const { title, description, startingPrice, startTime, endTime, category, images } = req.body;
@@ -305,4 +305,269 @@ const updateAuctionTiming = asyncHandler(async (req, res) => {
     return res.status(200).json(new apiResponse(200, updatedAuction,"Auction timing updated successfully"));
 });
 
-export { createAuction, uploadAuctionImage, updateAuction, updateAuctionPrice, updateAuctionTiming };
+const updateAuctionImages = asyncHandler(async (req, res) => {
+    const { images } = req.body;
+    const { id } = req.params;
+    const sellerId = (req as any).user.id;
+
+    if (typeof id !== "string") {
+        throw new apiError(400, "Invalid auction ID");
+    }
+
+    if (!Array.isArray(images) || images.length < 4 || images.length > 6) {
+        throw new apiError(400, "Auction must have between 4 and 6 images");
+    }
+
+    // Validate individual images
+    for (const image of images) {
+        if (
+            typeof image !== "object" ||
+            image === null ||
+            Array.isArray(image) ||
+            typeof image.url !== "string" ||
+            !image.url.trim() ||
+            typeof image.publicId !== "string" ||
+            !image.publicId.trim()
+        ) {
+            throw new apiError(400, "Invalid image details");
+        }
+    }
+
+    // Prevent duplicate images
+    const publicIds = images.map(image => image.publicId);
+
+    if (new Set(publicIds).size !== publicIds.length) {
+        throw new apiError(400, "Duplicate images are not allowed");
+    }
+
+    const auction = await prisma.auction.findUnique({
+        where: { id }
+    });
+
+    if (!auction) {
+        throw new apiError(404, "Auction not found");
+    }
+
+    if (auction.sellerId !== sellerId) {
+        throw new apiError(403, "Unauthorized Access");
+    }
+
+    if (auction.status !== "UPCOMING") {
+        throw new apiError(400, "Images can only be updated before the auction starts");
+    }
+
+    const remainingTime = auction.startTime.getTime() - Date.now();
+
+    if (remainingTime <= 5 * 60 * 1000) {
+        throw new apiError(400, "Auction images can no longer be changed");
+    }
+
+    //old images 
+    const oldImages = auction.images as {
+        url: string;
+        publicId: string;
+    }[];
+
+    // Find removed images
+    const newPublicIds = new Set(publicIds);
+
+    // Old vs new image check
+    const removedImages = oldImages.filter(
+        image => !newPublicIds.has(image.publicId)
+    );
+
+    const updatedAuction = await prisma.auction.update({
+        where: { id },
+        data: {
+            images
+        }
+    });
+
+    // removal of images from cloudinary
+    for (const image of removedImages) {
+        await deleteFromCloudinary(image.publicId);
+    }
+
+    return res.status(200).json(
+        new apiResponse(200,updatedAuction,"Auction images updated successfully"));
+});
+
+const deleteAuction = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const sellerId = (req as any).user.id;
+
+    if (typeof id !== "string") {
+        throw new apiError(400, "Invalid auction ID");
+    }
+
+    const auction = await prisma.auction.findUnique({
+        where: { id }
+    });
+
+    if (!auction) {
+        throw new apiError(404, "Auction not found");
+    }
+
+    if (auction.sellerId !== sellerId) {
+        throw new apiError(403, "Unauthorized Access");
+    }
+
+    if (auction.status !== "UPCOMING") {
+        throw new apiError(400, "Only upcoming auctions can be deleted");
+    }
+
+    const remainingTime = auction.startTime.getTime() - Date.now();
+
+    if (remainingTime <= 5 * 60 * 1000) {
+        throw new apiError(400, "Auction can no longer be deleted");
+    }
+
+    // Check whether bids exist, redundant check for future purposes
+    const bidCount = await prisma.bid.count({
+        where: { auctionId: id }
+    });
+
+    if (bidCount > 0) {
+        throw new apiError(400, "Auction with bids cannot be deleted");
+    }
+
+    // Get existing images before deleting auction
+    const images = auction.images as {
+        url: string;
+        publicId: string;
+    }[];
+
+    await prisma.auction.delete({
+        where: { id }
+    });
+
+    // Delete images from Cloudinary
+    for (const image of images) {
+        await deleteFromCloudinary(image.publicId);
+    }
+
+    return res.status(200).json(new apiResponse(200, null, "Auction deleted successfully"));
+});
+
+const cancelAuction = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const sellerId = (req as any).user.id;
+
+    if (typeof id !== "string") {
+        throw new apiError(400, "Invalid auction ID");
+    }
+
+    const cancelledAuction = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`
+            SELECT "id" FROM "Auction"
+            WHERE "id" = ${id}
+            FOR UPDATE
+        `;
+
+        const auction = await tx.auction.findUnique({
+            where: { id }
+        });
+
+        if (!auction) {
+            throw new apiError(404, "Auction not found");
+        }
+
+        if (auction.sellerId !== sellerId) {
+            throw new apiError(403, "Unauthorized Access");
+        }
+
+        if (auction.status === "UPCOMING") {
+            const remainingTime = auction.startTime.getTime() - Date.now();
+
+            if (remainingTime <= 0 || remainingTime > 5 * 60 * 1000) {
+                throw new apiError(400, "Upcoming auctions can only be cancelled within the final 5 minutes before starting");
+            }
+        } else if (auction.status !== "ACTIVE") {
+            throw new apiError(400, "This auction can no longer be cancelled");
+        }
+
+        // Check whether bids exist
+        const bidCount = await tx.bid.count({
+            where: { auctionId: id }
+        });
+
+        if (bidCount > 0) {
+            throw new apiError(400, "Auction with bids cannot be cancelled");
+        }
+
+        const updatedAuction = await tx.auction.update({
+            where: { id },
+            data: {
+                status: "CANCELLED"
+            }
+        });
+
+        return updatedAuction;
+    });
+
+    return res.status(200).json(new apiResponse(200, cancelledAuction, "Auction cancelled successfully"));
+});
+
+const getAuctionById = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const viewerId = (req as any).user?.id;
+
+    if (typeof id !== "string") {
+        throw new apiError(400, "Invalid auction ID");
+    }
+
+    // Fetch auction with seller details
+    // include is used to fetch related data, in this case, the seller's details associated with the auction.
+    // The select option is used to specify which fields of the seller we want to retrieve. 
+    const auction = await prisma.auction.findUnique({
+        where: { id },
+        include: {
+            seller: {
+                select: {
+                    id: true,
+                    fullName: true,
+                    username: true,
+                    profilePicture: true
+                }
+            }
+        }
+    });
+
+    if (!auction) {
+        throw new apiError(404, "Auction not found");
+    }
+
+    if (
+        auction.status === "CANCELLED" &&
+        auction.sellerId !== viewerId
+    ) {
+        throw new apiError(404, "Auction not found");
+    }
+
+    return res.status(200).json(
+        new apiResponse(200, auction, "Auction fetched successfully")
+    );
+});
+
+const getAllAuctions = asyncHandler(async (req, res) => {
+    const {
+        category,
+        status,
+        search,
+        sortBy = "upcoming",
+        page = "1",
+        limit = "12"
+    } = req.query;
+
+    const minPrice = Number(req.query.minPrice ?? 0);
+    const maxPrice = Number(req.query.maxPrice ?? 1000000);
+
+    const pageNumber = Number(page);
+    const limitNumber = Number(limit);
+
+});
+
+
+
+
+export { createAuction, uploadAuctionImage, updateAuction, updateAuctionPrice, updateAuctionTiming, updateAuctionImages, deleteAuction, cancelAuction, getAuctionById };
