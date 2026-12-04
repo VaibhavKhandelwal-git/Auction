@@ -34,6 +34,13 @@ const login = asyncHandler(async(req,res)=>{
         omit: {
             password: true,
             refreshToken: true
+        },
+        include:{
+            wallet:{
+                select:{
+                    balance:true
+                }
+            }
         }
     });
 
@@ -105,7 +112,10 @@ const signup = asyncHandler(async (req, res) => {
             username: username.trim(),
             fullName: fullname.trim(),
             email: email.trim(),
-            password: await bcrypt.hash(password, 10)
+            password: await bcrypt.hash(password, 10),
+            wallet:{
+                create:{}
+            }
         }
     });
 
@@ -116,6 +126,13 @@ const signup = asyncHandler(async (req, res) => {
         omit: {
             password: true,
             refreshToken: true
+        },
+        include:{
+            wallet:{
+                select:{
+                    balance:true
+                }
+            }
         }
     });
 

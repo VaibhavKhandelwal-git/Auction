@@ -552,22 +552,361 @@ const getAuctionById = asyncHandler(async (req, res) => {
 const getAllAuctions = asyncHandler(async (req, res) => {
     const {
         category,
-        status,
+        status = "ACTIVE",
         search,
-        sortBy = "upcoming",
+        sortBy,
         page = "1",
-        limit = "12"
     } = req.query;
+
+    const limit = 12;
 
     const minPrice = Number(req.query.minPrice ?? 0);
     const maxPrice = Number(req.query.maxPrice ?? 1000000);
 
     const pageNumber = Number(page);
-    const limitNumber = Number(limit);
+    const limitNumber = limit;
 
+    if (!Number.isInteger(pageNumber) || pageNumber < 1) {
+        throw new apiError(400, "Invalid page number");
+    }
+
+    if (!Number.isFinite(minPrice) || !Number.isFinite(maxPrice) || minPrice < 0 || maxPrice < minPrice) {
+        throw new apiError(400, "Invalid price range");
+    }
+    
+    //filtering auctions based on query params
+    const where: any = {
+        status: status,
+        startingPrice: {
+            gte: minPrice,
+            lte: maxPrice
+        }
+    };
+
+    if (category) {
+        where.category = category;
+    }
+
+    if (search) {
+        where.title = {
+            contains: search,
+            mode: "insensitive"
+        };
+    }
+
+    // Sorting logic based on sortBy parameter
+    let orderBy: any;
+
+    if (sortBy === "asc") {
+        if (status === "UPCOMING") {
+            orderBy = { startTime: "asc" };
+        } else {
+            orderBy = { endTime: "asc" };
+        }
+    } else if (sortBy === "desc") {
+        if (status === "UPCOMING") {
+            orderBy = { startTime: "desc" };
+        } else {
+            orderBy = { endTime: "desc" };
+        }
+    } else if (sortBy === "priceLowToHigh") {
+        orderBy = { startingPrice: "asc" };
+    } else if (sortBy === "priceHighToLow") {
+        orderBy = { startingPrice: "desc" };
+    } else if (sortBy !== undefined) {
+        throw new apiError(400, "Invalid sorting option");
+    }
+
+    const skip = (pageNumber - 1) * limitNumber;
+    const take = limitNumber;
+
+    const auctions = await prisma.auction.findMany({
+        where,
+        orderBy,
+        skip,
+        take,
+        include: {
+            seller: {
+                select: {
+                    id: true,
+                    fullName: true,
+                    username: true,
+                    profilePicture: true
+                }
+            }
+        }
+    });
+
+    const totalAuctions = await prisma.auction.count({where});
+
+    return res.status(200).json(
+    new apiResponse(200, {auctions,
+        pagination: {
+            currentPage: pageNumber,
+            hasNextPage: skip + auctions.length < totalAuctions,
+            hasPreviousPage: pageNumber > 1
+        }
+    }, "Auctions fetched successfully")
+);
+});
+
+const getMyAuctions = asyncHandler(async (req, res) => {
+    const sellerId = (req as any).user.id;
+
+    const {
+        status,
+        sortBy = "latest",
+        page = "1"
+    } = req.query;
+
+    const limit = 8;
+
+    const pageNumber = Number(page);
+
+    if (!Number.isInteger(pageNumber) || pageNumber < 1) {
+        throw new apiError(400, "Invalid page number");
+    }
+
+    // Filtering auctions based on status
+    const where: any = {
+        sellerId: sellerId
+    };
+
+    if (sortBy === "highestBid") {
+        where.status = "ENDED";
+    } else if (status) {
+        where.status = status;
+    }
+
+    // Sorting auctions
+    let orderBy: any;
+
+    if (sortBy === "latest") {
+        orderBy = { createdAt: "desc" };
+    } else if (sortBy === "oldest") {
+        orderBy = { createdAt: "asc" };
+    } else if (sortBy === "highestBid") {
+        orderBy = { currentPrice: "desc" };
+    } else {
+        throw new apiError(400, "Invalid sorting option");
+    }
+
+    const skip = (pageNumber - 1) * limit;
+
+    const auctions = await prisma.auction.findMany({
+        where,
+        orderBy,
+        skip,
+        take: limit,
+        include: {
+            winner: {
+                select: {
+                    id: true,
+                    fullName: true,
+                    username: true,
+                    profilePicture: true
+                }
+            }
+        }
+    });
+
+    const totalAuctions = await prisma.auction.count({ where });
+
+    return res.status(200).json(
+        new apiResponse(200, {
+            auctions,
+            pagination: {
+                currentPage: pageNumber,
+                hasNextPage: skip + auctions.length < totalAuctions,
+                hasPreviousPage: pageNumber > 1
+            }
+        }, "Your auctions fetched successfully")
+    );
+});
+
+const getMyWonAuctions = asyncHandler(async (req, res) => {
+    const userId = (req as any).user.id;
+
+    const {
+        page = "1"
+    } = req.query;
+
+    const limit = 8;
+    const pageNumber = Number(page);
+
+    if (!Number.isInteger(pageNumber) || pageNumber < 1) {
+        throw new apiError(400, "Invalid page number");
+    }
+
+    // Fetch auctions won by the logged-in user
+    const where = {
+        winnerId: userId,
+        status: "ENDED" as const
+    };
+
+    const skip = (pageNumber - 1) * limit;
+
+    const auctions = await prisma.auction.findMany({
+        where,
+        orderBy: {
+            endTime: "desc"
+        },
+        skip,
+        take: limit,
+        include: {
+            seller: {
+                select: {
+                    id: true,
+                    fullName: true,
+                    username: true,
+                    profilePicture: true
+                }
+            }
+        }
+    });
+
+    const totalAuctions = await prisma.auction.count({ where });
+
+    return res.status(200).json(
+        new apiResponse(200, {
+            auctions,
+            pagination: {
+                currentPage: pageNumber,
+                hasNextPage: skip + auctions.length < totalAuctions,
+                hasPreviousPage: pageNumber > 1
+            }
+        }, "Won auctions fetched successfully")
+    );
+});
+
+const getMyParticipatedAuctions = asyncHandler(async (req, res) => {
+    const userId = (req as any).user.id;
+
+    const {
+        page = "1"
+    } = req.query;
+
+    const limit = 8;
+    const pageNumber = Number(page);
+
+    if (!Number.isInteger(pageNumber) || pageNumber < 1) {
+        throw new apiError(400, "Invalid page number");
+    }
+
+    // Fetch auctions where the user has placed at least one bid
+    const where = {
+        bids: {
+            some: {
+                userId: userId
+            }
+        }
+    };
+
+    const skip = (pageNumber - 1) * limit;
+
+    const auctions = await prisma.auction.findMany({
+        where,
+        orderBy: {
+            updatedAt: "desc"
+        },
+        skip,
+        take: limit,
+        include: {
+            seller: {
+                select: {
+                    id: true,
+                    fullName: true,
+                    username: true,
+                    profilePicture: true
+                }
+            },
+            bids: {
+                where: {
+                    userId: userId
+                },
+                orderBy: {
+                    amount: "desc"
+                },
+                take: 1,
+                select: {
+                    amount: true,
+                    createdAt: true
+                }
+            }
+        }
+    });
+
+    const totalAuctions = await prisma.auction.count({ where });
+
+    return res.status(200).json(
+        new apiResponse(200, {
+            auctions,
+            pagination: {
+                currentPage: pageNumber,
+                hasNextPage: skip + auctions.length < totalAuctions,
+                hasPreviousPage: pageNumber > 1
+            }
+        }, "Participated auctions fetched successfully")
+    );
+});
+
+const getAuctionBids = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const viewerId = (req as any).user?.id;
+
+    if (typeof id !== "string") {
+        throw new apiError(400, "Invalid auction ID");
+    }
+
+    const auction = await prisma.auction.findUnique({
+        where: { id },
+        select: {
+            id: true,
+            status: true,
+            sellerId: true
+        }
+    });
+
+    if (!auction) {
+        throw new apiError(404, "Auction not found");
+    }
+
+    // Cancelled auctions are visible only to their sellers
+    if (
+        auction.status === "CANCELLED" &&
+        auction.sellerId !== viewerId
+    ) {
+        throw new apiError(404, "Auction not found");
+    }
+
+    const bids = await prisma.bid.findMany({
+        where: {
+            auctionId: id
+        },
+        orderBy: {
+            createdAt: "desc"
+        },
+        take: 6,
+        include: {
+            user: {
+                select: {
+                    id: true,
+                    fullName: true,
+                    username: true,
+                    profilePicture: true
+                }
+            }
+        }
+    });
+
+    return res.status(200).json(
+        new apiResponse(200, bids, "Auction bid history fetched successfully")
+    );
 });
 
 
 
 
-export { createAuction, uploadAuctionImage, updateAuction, updateAuctionPrice, updateAuctionTiming, updateAuctionImages, deleteAuction, cancelAuction, getAuctionById };
+
+
+export { createAuction, uploadAuctionImage, updateAuction, updateAuctionPrice, updateAuctionTiming, updateAuctionImages, deleteAuction, cancelAuction, getAuctionById, getAllAuctions, getMyAuctions, getMyWonAuctions, getMyParticipatedAuctions, getAuctionBids };
